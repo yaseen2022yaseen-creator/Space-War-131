@@ -1,0 +1,1383 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <title>F-16: معركة الصمود الجوي</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { overflow: hidden; background: #000; font-family: 'Segoe UI', sans-serif; }
+        #game-container { position: relative; width: 100vw; height: 100vh; }
+        canvas { display: block; background: #010a16; }
+        #hud {
+            position: absolute; top: 15px; left: 15px; color: #00ffcc;
+            pointer-events: none; text-shadow: 2px 2px 4px #000; z-index: 10;
+        }
+        .stat { font-size: 18px; margin-bottom: 6px; font-weight: bold; }
+        #boss-ui {
+            position: absolute; top: 15px; left: 50%; transform: translateX(-50%);
+            width: 400px; display: none; text-align: center; z-index: 10;
+        }
+        #boss-label { color: #ff0000; font-weight: bold; margin-bottom: 5px; font-size: 18px; }
+        #boss-bar { width: 100%; height: 14px; background: #333; border: 2px solid #fff; border-radius: 7px; }
+        #boss-fill { width: 100%; height: 100%; background: linear-gradient(to right, #ff0000, #ff6666); border-radius: 5px; transition: width 0.2s; }
+        #damage-flash {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(255, 0, 0, 0.3); display: none; pointer-events: none; z-index: 20;
+        }
+        #msg {
+            position: absolute; top: 35%; left: 50%; transform: translate(-50%, -50%);
+            color: #ff3300; font-size: 40px; text-align: center; display: none;
+            font-weight: bold; text-shadow: 0 0 15px #000; z-index: 10;
+        }
+        #end-screen {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0, 0, 0, 0.9); display: none; justify-content: center;
+            align-items: center; flex-direction: column; color: #fff; z-index: 30;
+        }
+        #end-title { font-size: 50px; margin-bottom: 20px; color: #ff3300; }
+        #end-message { font-size: 24px; margin-bottom: 30px; }
+        #restart-button {
+            padding: 12px 35px; font-size: 20px; background: #00ffcc; color: #000;
+            border: none; border-radius: 8px; cursor: pointer; font-weight: bold;
+        }
+        #restart-button:hover { background: #00ccaa; }
+        #controls {
+            position: absolute; bottom: 15px; left: 15px; color: #66ffcc;
+            font-size: 14px; z-index: 10; opacity: 0.8;
+        }
+    </style>
+</head>
+<body>
+<div id="game-container">
+    <div id="hud">
+        <div class="stat">الإسقاطات: <span id="kills">0</span> / 70</div>
+        <div class="stat">الصحة: <span id="health">100</span>%</div>
+        <div class="stat">القواعد: <span id="bases">0</span></div>
+        <div class="stat">صواريخ D: <span id="gmissiles">5</span></div>
+    </div>
+    <div id="boss-ui">
+        <div id="boss-label">⚠️ المركبة الأم ⚠️</div>
+        <div id="boss-bar"><div id="boss-fill"></div></div>
+    </div>
+    <div id="damage-flash"></div>
+    <div id="msg">⚠️ تحذير: المركبة الأم قادمة! ⚠️</div>
+    <div id="end-screen">
+        <h1 id="end-title"></h1>
+        <p id="end-message"></p>
+        <button id="restart-button">🔄 العب مجدداً</button>
+    </div>
+    <div id="controls">
+        الأسهم: التحرك | A: إطلاق النار | S: صاروخ موجه | D: صاروخ أرضي (انزل للنصف)
+    </div>
+    <canvas id="gameCanvas"></canvas>
+</div>
+
+<script>
+// إعداد Canvas
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+
+function resizeCanvas() {
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+}
+resizeCanvas();
+window.addEventListener('resize', resizeCanvas);
+
+const W = () => canvas.width;
+const H = () => canvas.height;
+
+// الصوت
+let audioCtx = null;
+function initAudio() {
+    if (!audioCtx) {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    }
+}
+
+function playSound(type) {
+    if (!audioCtx) return;
+    try {
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        
+        if (type === 'shoot') {
+            osc.type = 'square';
+            osc.frequency.setValueAtTime(150, audioCtx.currentTime);
+            osc.frequency.exponentialRampToValueAtTime(50, audioCtx.currentTime + 0.1);
+            gain.gain.setValueAtTime(0.3, audioCtx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.1);
+            osc.start();
+            osc.stop(audioCtx.currentTime + 0.1);
+        } else if (type === 'missile') {
+            osc.type = 'sawtooth';
+            osc.frequency.setValueAtTime(400, audioCtx.currentTime);
+            osc.frequency.exponentialRampToValueAtTime(100, audioCtx.currentTime + 0.4);
+            gain.gain.setValueAtTime(0.2, audioCtx.currentTime);
+            gain.gain.linearRampToValueAtTime(0, audioCtx.currentTime + 0.4);
+            osc.start();
+            osc.stop(audioCtx.currentTime + 0.4);
+        } else if (type === 'explosion') {
+            osc.type = 'triangle';
+            osc.frequency.setValueAtTime(100, audioCtx.currentTime);
+            osc.frequency.exponentialRampToValueAtTime(20, audioCtx.currentTime + 0.3);
+            gain.gain.setValueAtTime(0.4, audioCtx.currentTime);
+            gain.gain.linearRampToValueAtTime(0, audioCtx.currentTime + 0.3);
+            osc.start();
+            osc.stop(audioCtx.currentTime + 0.3);
+        } else if (type === 'powerup') {
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(600, audioCtx.currentTime);
+            osc.frequency.exponentialRampToValueAtTime(1200, audioCtx.currentTime + 0.2);
+            gain.gain.setValueAtTime(0.2, audioCtx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.2);
+            osc.start();
+            osc.stop(audioCtx.currentTime + 0.2);
+        }
+    } catch(e) {}
+}
+
+// متغيرات اللعبة
+let gameRunning = true;
+let kills = 0;
+let health = 100;
+let basesDestroyed = 0;
+let groundMissileCount = 5;
+let scrollX = 0;
+let scrollSpeed = 2;
+
+let keys = {};
+let isBossPhase = false;
+let boss = null;
+
+// القدرات
+let shieldEnd = 0;
+let laserEnd = 0;
+let fireEnd = 0;
+
+// المصفوفات
+let stars = [];
+let terrainHills = [];
+let terrainObjects = [];
+let groundBases = [];
+let enemies = [];
+let bullets = [];
+let missiles = [];
+let groundMissiles = [];
+let enemyBullets = [];
+let baseBullets = [];
+let bossMissiles = [];
+let particles = [];
+let powerups = [];
+
+// اللاعب (حجم أصغر لمنظور أبعد)
+const player = {
+    x: 100,
+    y: 300,
+    w: 70,
+    h: 35,
+    speed: 7,
+    lastShot: 0,
+    shotDelay: 80
+};
+
+// تهيئة النجوم
+function initStars() {
+    stars = [];
+    for (let i = 0; i < 200; i++) {
+        stars.push({
+            x: Math.random() * W(),
+            y: Math.random() * H() * 0.65,
+            r: Math.random() * 1.5 + 0.5,
+            speed: Math.random() * 0.5 + 0.2,
+            blink: Math.random() * Math.PI * 2
+        });
+    }
+}
+
+// تهيئة التضاريس
+function initTerrain() {
+    terrainHills = [];
+    terrainObjects = [];
+    
+    // إنشاء هضاب
+    for (let i = 0; i < 30; i++) {
+        terrainHills.push({
+            x: i * 300 + Math.random() * 100,
+            w: 150 + Math.random() * 100,
+            h: 30 + Math.random() * 40
+        });
+    }
+    
+    // إنشاء عناصر التضاريس
+    for (let i = 0; i < 60; i++) {
+        const types = ['tree', 'rock', 'cactus', 'bush'];
+        terrainObjects.push({
+            x: i * 150 + Math.random() * 80,
+            type: types[Math.floor(Math.random() * types.length)],
+            scale: 0.5 + Math.random() * 0.5
+        });
+    }
+}
+
+// تهيئة القواعد
+function initBases() {
+    groundBases = [];
+    for (let i = 0; i < 8; i++) {
+        addNewBase(800 + i * 600);
+    }
+}
+
+function addNewBase(x) {
+    const types = ['bunker', 'radar', 'sam', 'turret', 'command'];
+    groundBases.push({
+        x: x,
+        type: types[Math.floor(Math.random() * types.length)],
+        hp: 100,
+        lastShot: 0,
+        shotDelay: 1500 + Math.random() * 1000
+    });
+}
+
+// رسم النجوم
+function drawStars() {
+    stars.forEach(s => {
+        s.x -= s.speed;
+        s.blink += 0.03;
+        if (s.x < 0) s.x = W();
+        
+        ctx.globalAlpha = 0.5 + 0.5 * Math.sin(s.blink);
+        ctx.fillStyle = '#fff';
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+        ctx.fill();
+    });
+    ctx.globalAlpha = 1;
+}
+
+// رسم الأرض
+function drawGround() {
+    const groundY = H() * 0.7;
+    
+    // خلفية السماء السفلية
+    const skyGrad = ctx.createLinearGradient(0, groundY - 100, 0, groundY);
+    skyGrad.addColorStop(0, 'transparent');
+    skyGrad.addColorStop(1, 'rgba(139, 90, 43, 0.2)');
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(0, groundY - 100, W(), 100);
+    
+    // الأرض
+    const gndGrad = ctx.createLinearGradient(0, groundY, 0, H());
+    gndGrad.addColorStop(0, '#b8860b');
+    gndGrad.addColorStop(0.5, '#8b6914');
+    gndGrad.addColorStop(1, '#5c4a1f');
+    ctx.fillStyle = gndGrad;
+    ctx.fillRect(0, groundY, W(), H() - groundY);
+    
+    // الهضاب
+    terrainHills.forEach(hill => {
+        const hx = hill.x - scrollX;
+        if (hx > -300 && hx < W() + 100) {
+            ctx.fillStyle = '#9b7014';
+            ctx.beginPath();
+            ctx.moveTo(hx, groundY);
+            ctx.quadraticCurveTo(hx + hill.w/2, groundY - hill.h, hx + hill.w, groundY);
+            ctx.fill();
+        }
+    });
+    
+    // العناصر
+    terrainObjects.forEach(obj => {
+        const ox = obj.x - scrollX;
+        if (ox > -50 && ox < W() + 50) {
+            drawTerrainObject(ox, groundY, obj.type, obj.scale);
+        }
+    });
+}
+
+function drawTerrainObject(x, groundY, type, scale) {
+    ctx.save();
+    ctx.translate(x, groundY);
+    
+    if (type === 'tree') {
+        ctx.fillStyle = '#4a3020';
+        ctx.fillRect(-3 * scale, -25 * scale, 6 * scale, 25 * scale);
+        ctx.fillStyle = '#228b22';
+        ctx.beginPath();
+        ctx.arc(0, -30 * scale, 18 * scale, 0, Math.PI * 2);
+        ctx.fill();
+    } else if (type === 'rock') {
+        ctx.fillStyle = '#666';
+        ctx.beginPath();
+        ctx.moveTo(-12 * scale, 0);
+        ctx.lineTo(-10 * scale, -18 * scale);
+        ctx.lineTo(8 * scale, -22 * scale);
+        ctx.lineTo(14 * scale, -8 * scale);
+        ctx.lineTo(10 * scale, 0);
+        ctx.fill();
+    } else if (type === 'cactus') {
+        ctx.fillStyle = '#2d5a27';
+        ctx.fillRect(-4 * scale, -35 * scale, 8 * scale, 35 * scale);
+        ctx.fillRect(-18 * scale, -28 * scale, 14 * scale, 6 * scale);
+        ctx.fillRect(-18 * scale, -35 * scale, 6 * scale, 12 * scale);
+        ctx.fillRect(4 * scale, -22 * scale, 14 * scale, 6 * scale);
+        ctx.fillRect(12 * scale, -32 * scale, 6 * scale, 16 * scale);
+    } else if (type === 'bush') {
+        ctx.fillStyle = '#3d6b35';
+        ctx.beginPath();
+        ctx.ellipse(0, -8 * scale, 15 * scale, 10 * scale, 0, 0, Math.PI * 2);
+        ctx.fill();
+    }
+    
+    ctx.restore();
+}
+
+// رسم القواعد
+function drawBase(base) {
+    const bx = base.x - scrollX;
+    if (bx < -100 || bx > W() + 100) return;
+    
+    const groundY = H() * 0.7;
+    
+    ctx.save();
+    ctx.translate(bx, groundY);
+    
+    const hp = base.hp / 100;
+    
+    if (base.type === 'bunker') {
+        const grad = ctx.createLinearGradient(0, -35, 0, 0);
+        grad.addColorStop(0, '#4a4a4a');
+        grad.addColorStop(1, '#2a2a2a');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.moveTo(-40, 0);
+        ctx.lineTo(-35, -25);
+        ctx.lineTo(35, -25);
+        ctx.lineTo(40, 0);
+        ctx.fill();
+        
+        ctx.fillStyle = '#333';
+        ctx.beginPath();
+        ctx.arc(0, -25, 20, Math.PI, 0);
+        ctx.fill();
+        
+        ctx.fillStyle = '#222';
+        ctx.save();
+        ctx.translate(0, -30);
+        ctx.rotate(-0.3);
+        ctx.fillRect(0, -3, 30, 6);
+        ctx.restore();
+        
+    } else if (base.type === 'radar') {
+        ctx.fillStyle = '#444';
+        ctx.fillRect(-5, -50, 10, 50);
+        
+        ctx.save();
+        ctx.translate(0, -50);
+        ctx.rotate(Date.now() / 400);
+        ctx.fillStyle = '#00cc00';
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(-25, -12);
+        ctx.lineTo(-20, 0);
+        ctx.lineTo(-25, 12);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+        
+    } else if (base.type === 'sam') {
+        ctx.fillStyle = '#3a3a3a';
+        ctx.fillRect(-35, -12, 70, 12);
+        
+        for (let i = -1; i <= 1; i++) {
+            ctx.save();
+            ctx.translate(i * 18, -12);
+            ctx.rotate(-0.5);
+            ctx.fillStyle = '#800000';
+            ctx.fillRect(-3, -28, 6, 28);
+            ctx.fillStyle = '#ff4444';
+            ctx.beginPath();
+            ctx.moveTo(0, -35);
+            ctx.lineTo(-4, -28);
+            ctx.lineTo(4, -28);
+            ctx.closePath();
+            ctx.fill();
+            ctx.restore();
+        }
+        
+    } else if (base.type === 'turret') {
+        ctx.fillStyle = '#3a3a3a';
+        ctx.fillRect(-12, -40, 24, 40);
+        
+        ctx.fillStyle = '#4a4a4a';
+        ctx.beginPath();
+        ctx.arc(0, -45, 22, 0, Math.PI * 2);
+        ctx.fill();
+        
+        ctx.fillStyle = '#222';
+        ctx.fillRect(15, -52, 35, 5);
+        ctx.fillRect(15, -43, 35, 5);
+        
+    } else if (base.type === 'command') {
+        const grad = ctx.createLinearGradient(-45, -50, 45, 0);
+        grad.addColorStop(0, '#4a5568');
+        grad.addColorStop(1, '#2d3748');
+        ctx.fillStyle = grad;
+        ctx.fillRect(-45, -50, 90, 50);
+        
+        ctx.fillStyle = '#00ffff';
+        ctx.shadowBlur = 8;
+        ctx.shadowColor = '#00ffff';
+        for (let i = -2; i <= 2; i++) {
+            ctx.fillRect(i * 16 - 5, -40, 10, 15);
+        }
+        ctx.shadowBlur = 0;
+        
+        ctx.fillStyle = '#ff0000';
+        ctx.fillRect(-2, -65, 4, 15);
+        ctx.beginPath();
+        ctx.arc(0, -65, 5, 0, Math.PI * 2);
+        ctx.fill();
+    }
+    
+    // شريط الصحة
+    ctx.fillStyle = '#333';
+    ctx.fillRect(-30, -60, 60, 6);
+    ctx.fillStyle = hp > 0.5 ? '#00ff00' : hp > 0.25 ? '#ffff00' : '#ff0000';
+    ctx.fillRect(-30, -60, 60 * hp, 6);
+    
+    ctx.restore();
+}
+
+// رسم الطائرة البطل
+function drawPlayer() {
+    ctx.save();
+    ctx.translate(player.x, player.y);
+    
+    // الظل
+    ctx.fillStyle = 'rgba(0,0,0,0.3)';
+    ctx.beginPath();
+    ctx.ellipse(35, 25, 30, 8, 0, 0, Math.PI * 2);
+    ctx.fill();
+    
+    // الجسم الرئيسي
+    const bodyGrad = ctx.createLinearGradient(0, 0, 70, 35);
+    bodyGrad.addColorStop(0, '#1a1a2e');
+    bodyGrad.addColorStop(0.5, '#16213e');
+    bodyGrad.addColorStop(1, '#0f3460');
+    
+    ctx.fillStyle = bodyGrad;
+    ctx.shadowBlur = 15;
+    ctx.shadowColor = '#00ffff';
+    
+    ctx.beginPath();
+    ctx.moveTo(70, 17);
+    ctx.lineTo(55, 5);
+    ctx.lineTo(25, 2);
+    ctx.lineTo(8, 10);
+    ctx.lineTo(0, 17);
+    ctx.lineTo(8, 25);
+    ctx.lineTo(25, 33);
+    ctx.lineTo(55, 30);
+    ctx.closePath();
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    
+    // الأجنحة
+    ctx.fillStyle = '#0f3460';
+    ctx.beginPath();
+    ctx.moveTo(30, 12);
+    ctx.lineTo(15, -8);
+    ctx.lineTo(10, 0);
+    ctx.lineTo(25, 12);
+    ctx.closePath();
+    ctx.fill();
+    
+    ctx.beginPath();
+    ctx.moveTo(30, 23);
+    ctx.lineTo(15, 43);
+    ctx.lineTo(10, 35);
+    ctx.lineTo(25, 23);
+    ctx.closePath();
+    ctx.fill();
+    
+    // الذيل
+    ctx.beginPath();
+    ctx.moveTo(8, 14);
+    ctx.lineTo(-8, 5);
+    ctx.lineTo(-5, 17);
+    ctx.lineTo(-8, 30);
+    ctx.lineTo(8, 21);
+    ctx.closePath();
+    ctx.fill();
+    
+    // قمرة القيادة
+    const cockpitGrad = ctx.createRadialGradient(50, 17, 3, 50, 17, 12);
+    cockpitGrad.addColorStop(0, '#00ffff');
+    cockpitGrad.addColorStop(1, '#004488');
+    ctx.fillStyle = cockpitGrad;
+    ctx.shadowBlur = 10;
+    ctx.shadowColor = '#00ffff';
+    ctx.beginPath();
+    ctx.ellipse(50, 17, 12, 7, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    
+    // خطوط الطاقة
+    ctx.strokeStyle = '#00ffff';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(60, 14);
+    ctx.lineTo(40, 14);
+    ctx.moveTo(60, 20);
+    ctx.lineTo(40, 20);
+    ctx.stroke();
+    
+    // اللهب
+    const flameLen = 15 + Math.random() * 8;
+    const flameGrad = ctx.createLinearGradient(-flameLen, 17, 0, 17);
+    flameGrad.addColorStop(0, 'transparent');
+    flameGrad.addColorStop(0.4, '#ff4400');
+    flameGrad.addColorStop(0.7, '#ffaa00');
+    flameGrad.addColorStop(1, '#00ffff');
+    
+    ctx.fillStyle = flameGrad;
+    ctx.beginPath();
+    ctx.moveTo(0, 12);
+    ctx.lineTo(-flameLen, 17);
+    ctx.lineTo(0, 22);
+    ctx.closePath();
+    ctx.fill();
+    
+    // الدرع
+    if (Date.now() < shieldEnd) {
+        ctx.strokeStyle = '#00aaff';
+        ctx.lineWidth = 3;
+        ctx.shadowBlur = 20;
+        ctx.shadowColor = '#00aaff';
+        ctx.globalAlpha = 0.4 + 0.3 * Math.sin(Date.now() / 60);
+        ctx.beginPath();
+        ctx.ellipse(35, 17, 55, 35, 0, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+        ctx.shadowBlur = 0;
+    }
+    
+    ctx.restore();
+}
+
+// رسم العدو
+function drawEnemy(e) {
+    ctx.save();
+    ctx.translate(e.x, e.y);
+    
+    // الجسم
+    const grad = ctx.createLinearGradient(0, 0, 50, 28);
+    grad.addColorStop(0, '#8b0000');
+    grad.addColorStop(0.5, '#cc0000');
+    grad.addColorStop(1, '#4a0000');
+    
+    ctx.fillStyle = grad;
+    ctx.shadowBlur = 10;
+    ctx.shadowColor = '#ff0000';
+    
+    ctx.beginPath();
+    ctx.moveTo(0, 14);
+    ctx.lineTo(15, 5);
+    ctx.lineTo(35, 2);
+    ctx.lineTo(48, 8);
+    ctx.lineTo(55, 14);
+    ctx.lineTo(48, 20);
+    ctx.lineTo(35, 26);
+    ctx.lineTo(15, 23);
+    ctx.closePath();
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    
+    // الأجنحة
+    ctx.fillStyle = '#600000';
+    ctx.beginPath();
+    ctx.moveTo(30, 10);
+    ctx.lineTo(40, -5);
+    ctx.lineTo(35, 5);
+    ctx.closePath();
+    ctx.fill();
+    
+    ctx.beginPath();
+    ctx.moveTo(30, 18);
+    ctx.lineTo(40, 33);
+    ctx.lineTo(35, 23);
+    ctx.closePath();
+    ctx.fill();
+    
+    // العين
+    ctx.fillStyle = '#ffff00';
+    ctx.shadowBlur = 8;
+    ctx.shadowColor = '#ffff00';
+    ctx.beginPath();
+    ctx.ellipse(15, 14, 5, 3, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    
+    // اللهب
+    ctx.fillStyle = '#ff4400';
+    ctx.beginPath();
+    ctx.moveTo(55, 11);
+    ctx.lineTo(65, 14);
+    ctx.lineTo(55, 17);
+    ctx.closePath();
+    ctx.fill();
+    
+    ctx.restore();
+}
+
+// رسم البوس
+function drawBoss() {
+    if (!boss) return;
+    
+    ctx.save();
+    ctx.translate(boss.x + 120, boss.y + 90);
+    
+    boss.angle = (boss.angle || 0) + 0.015;
+    
+    // الظل
+    ctx.fillStyle = 'rgba(0,0,0,0.4)';
+    ctx.beginPath();
+    ctx.ellipse(15, 60, 100, 30, 0, 0, Math.PI * 2);
+    ctx.fill();
+    
+    // الحلقة الدوارة
+    ctx.save();
+    ctx.rotate(boss.angle);
+    ctx.strokeStyle = '#3a3a8e';
+    ctx.lineWidth = 10;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 110, 40, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+    
+    // الجسم
+    const bodyGrad = ctx.createRadialGradient(0, 0, 0, 0, 0, 100);
+    bodyGrad.addColorStop(0, '#4a4a6a');
+    bodyGrad.addColorStop(0.7, '#2a2a4a');
+    bodyGrad.addColorStop(1, '#1a1a2a');
+    ctx.fillStyle = bodyGrad;
+    ctx.beginPath();
+    ctx.ellipse(0, 5, 100, 55, 0, 0, Math.PI * 2);
+    ctx.fill();
+    
+    // القبة
+    const domeGrad = ctx.createRadialGradient(0, -20, 0, 0, -20, 50);
+    domeGrad.addColorStop(0, 'rgba(100, 200, 255, 0.7)');
+    domeGrad.addColorStop(1, 'rgba(0, 100, 200, 0.3)');
+    ctx.fillStyle = domeGrad;
+    ctx.beginPath();
+    ctx.ellipse(0, -20, 50, 40, 0, 0, Math.PI * 2);
+    ctx.fill();
+    
+    // الأضواء
+    for (let i = 0; i < 12; i++) {
+        const a = (i / 12) * Math.PI * 2 + boss.angle * 2;
+        const lx = Math.cos(a) * 95;
+        const ly = Math.sin(a) * 35 + 5;
+        const hue = (i * 30 + Date.now() / 15) % 360;
+        
+        ctx.fillStyle = `hsl(${hue}, 100%, 50%)`;
+        ctx.shadowBlur = 15;
+        ctx.shadowColor = `hsl(${hue}, 100%, 50%)`;
+        ctx.beginPath();
+        ctx.arc(lx, ly, 7, 0, Math.PI * 2);
+        ctx.fill();
+    }
+    ctx.shadowBlur = 0;
+    
+    // المدافع
+    ctx.fillStyle = '#ff0044';
+    ctx.shadowBlur = 10;
+    ctx.shadowColor = '#ff0044';
+    ctx.beginPath();
+    ctx.arc(-40, 40, 10, 0, Math.PI * 2);
+    ctx.arc(40, 40, 10, 0, Math.PI * 2);
+    ctx.arc(0, 50, 12, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    
+    // الحدود
+    ctx.strokeStyle = '#ff0044';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.ellipse(0, 5, 100, 55, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    
+    ctx.restore();
+}
+
+// إنشاء انفجار
+function createExplosion(x, y, big = false) {
+    playSound('explosion');
+    const count = big ? 50 : 25;
+    for (let i = 0; i < count; i++) {
+        const angle = Math.random() * Math.PI * 2;
+        const speed = Math.random() * (big ? 12 : 8) + 3;
+        particles.push({
+            x, y,
+            vx: Math.cos(angle) * speed,
+            vy: Math.sin(angle) * speed,
+            life: 1,
+            color: ['#ff6600', '#ffff00', '#ff0000', '#ffaa00'][Math.floor(Math.random() * 4)],
+            size: Math.random() * (big ? 8 : 5) + 2
+        });
+    }
+}
+
+// تحديث اللعبة
+function update() {
+    if (!gameRunning) return;
+    
+    // تحريك الخلفية
+    scrollX += scrollSpeed;
+    
+    // إضافة هضاب وعناصر جديدة
+    const lastHill = terrainHills[terrainHills.length - 1];
+    if (lastHill && lastHill.x - scrollX < W()) {
+        terrainHills.push({
+            x: lastHill.x + 250 + Math.random() * 100,
+            w: 150 + Math.random() * 100,
+            h: 30 + Math.random() * 40
+        });
+    }
+    
+    const lastObj = terrainObjects[terrainObjects.length - 1];
+    if (lastObj && lastObj.x - scrollX < W()) {
+        const types = ['tree', 'rock', 'cactus', 'bush'];
+        terrainObjects.push({
+            x: lastObj.x + 100 + Math.random() * 100,
+            type: types[Math.floor(Math.random() * types.length)],
+            scale: 0.5 + Math.random() * 0.5
+        });
+    }
+    
+    // إضافة قواعد جديدة
+    if (!isBossPhase) {
+        const lastBase = groundBases[groundBases.length - 1];
+        if (lastBase && lastBase.x - scrollX < W() + 200) {
+            addNewBase(lastBase.x + 500 + Math.random() * 200);
+        }
+    }
+    
+    // تحديث اللاعب
+    if (keys['ArrowUp'] && player.y > 30) player.y -= player.speed;
+    if (keys['ArrowDown'] && player.y < H() - 50) player.y += player.speed;
+    if (keys['ArrowLeft'] && player.x > 20) player.x -= player.speed;
+    if (keys['ArrowRight'] && player.x < W() * 0.45) player.x += player.speed;
+    
+    // إطلاق النار
+    if (keys['KeyA'] && Date.now() - player.lastShot > player.shotDelay) {
+        bullets.push({
+            x: player.x + 70,
+            y: player.y + 17,
+            isLaser: Date.now() < laserEnd,
+            isFire: Date.now() < fireEnd
+        });
+        playSound('shoot');
+        player.lastShot = Date.now();
+    }
+    
+    // صاروخ موجه
+    if (keys['KeyS']) {
+        keys['KeyS'] = false;
+        const target = isBossPhase ? boss : enemies[0];
+        if (target) {
+            missiles.push({
+                x: player.x + 60,
+                y: player.y + 17,
+                target
+            });
+            playSound('missile');
+        }
+    }
+    
+    // صاروخ أرضي
+    if (keys['KeyD'] && groundMissileCount > 0) {
+        keys['KeyD'] = false;
+        
+        // يجب أن يكون في النصف السفلي
+        if (player.y >= H() * 0.4) {
+            let targetBase = null;
+            let minDist = 350;
+            
+            for (const base of groundBases) {
+                const bx = base.x - scrollX;
+                if (bx > 0 && bx < W() && base.hp > 0) {
+                    const dist = Math.abs(player.x - bx);
+                    if (dist < minDist) {
+                        minDist = dist;
+                        targetBase = base;
+                    }
+                }
+            }
+            
+            if (targetBase) {
+                groundMissiles.push({
+                    x: player.x + 40,
+                    y: player.y + 30,
+                    target: targetBase
+                });
+                groundMissileCount--;
+                document.getElementById('gmissiles').textContent = groundMissileCount;
+                playSound('missile');
+            }
+        }
+    }
+    
+    // تحديث الرصاص
+    for (let i = bullets.length - 1; i >= 0; i--) {
+        bullets[i].x += 15;
+        if (bullets[i].x > W() + 50) bullets.splice(i, 1);
+    }
+    
+    // تحديث الصواريخ الموجهة
+    for (let i = missiles.length - 1; i >= 0; i--) {
+        const m = missiles[i];
+        if (m.target) {
+            const tx = m.target.x + (m.target.w || 120) / 2;
+            const ty = m.target.y + (m.target.h || 90) / 2;
+            const angle = Math.atan2(ty - m.y, tx - m.x);
+            m.x += Math.cos(angle) * 10;
+            m.y += Math.sin(angle) * 10;
+        } else {
+            m.x += 12;
+        }
+        if (m.x > W() + 100) missiles.splice(i, 1);
+    }
+    
+    // تحديث الصواريخ الأرضية
+    for (let i = groundMissiles.length - 1; i >= 0; i--) {
+        const gm = groundMissiles[i];
+        const tx = gm.target.x - scrollX;
+        const ty = H() * 0.7 - 30;
+        const dx = tx - gm.x;
+        const dy = ty - gm.y;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        
+        if (dist > 10) {
+            gm.x += (dx / dist) * 10;
+            gm.y += (dy / dist) * 10;
+        }
+        
+        if (dist < 25) {
+            gm.target.hp -= 60;
+            createExplosion(gm.x, gm.y, true);
+            groundMissiles.splice(i, 1);
+            
+            if (gm.target.hp <= 0) {
+                basesDestroyed++;
+                document.getElementById('bases').textContent = basesDestroyed;
+                if (basesDestroyed % 3 === 0) {
+                    groundMissileCount = Math.min(10, groundMissileCount + 2);
+                    document.getElementById('gmissiles').textContent = groundMissileCount;
+                }
+            }
+        }
+    }
+    
+    // تحديث الأعداء
+    if (!isBossPhase && Math.random() < 0.025) {
+        enemies.push({
+            x: W() + 50,
+            y: 50 + Math.random() * (H() * 0.5),
+            w: 55,
+            h: 28,
+            speed: 3 + Math.random() * 3,
+            lastShot: 0
+        });
+    }
+    
+    for (let i = enemies.length - 1; i >= 0; i--) {
+        const e = enemies[i];
+        e.x -= e.speed;
+        
+        // إطلاق النار
+        if (Date.now() - e.lastShot > 1200) {
+            enemyBullets.push({
+                x: e.x,
+                y: e.y + 14,
+                vx: -7
+            });
+            e.lastShot = Date.now();
+        }
+        
+        if (e.x < -60) enemies.splice(i, 1);
+    }
+    
+    // إطلاق من القواعد (فقط قبل البوس)
+    if (!isBossPhase) {
+        for (const base of groundBases) {
+            const bx = base.x - scrollX;
+            if (bx > 50 && bx < W() - 50 && base.hp > 0) {
+                if (Date.now() - base.lastShot > base.shotDelay) {
+                    const dx = player.x - bx;
+                    const dy = player.y - (H() * 0.7 - 30);
+                    const dist = Math.sqrt(dx * dx + dy * dy);
+                    
+                    baseBullets.push({
+                        x: bx,
+                        y: H() * 0.7 - 40,
+                        vx: (dx / dist) * 2.5,
+                        vy: (dy / dist) * 2.5
+                    });
+                    base.lastShot = Date.now();
+                }
+            }
+        }
+    }
+    
+    // تحديث طلقات الأعداء
+    for (let i = enemyBullets.length - 1; i >= 0; i--) {
+        enemyBullets[i].x += enemyBullets[i].vx;
+        if (enemyBullets[i].x < -20) enemyBullets.splice(i, 1);
+    }
+    
+    // تحديث طلقات القواعد
+    for (let i = baseBullets.length - 1; i >= 0; i--) {
+        const b = baseBullets[i];
+        b.x += b.vx;
+        b.y += b.vy;
+        if (b.x < -50 || b.x > W() + 50 || b.y < -50 || b.y > H() + 50) {
+            baseBullets.splice(i, 1);
+        }
+    }
+    
+    // تحديث البوس
+    if (isBossPhase && boss) {
+        boss.timer = (boss.timer || 0) + 16;
+        const cycle = (boss.timer % 5000) / 5000;
+        
+        if (cycle < 0.5) {
+            boss.x = W() - 280 + (W() * 0.3 - 280) * (cycle * 2);
+        } else {
+            boss.x = W() * 0.3 + (W() - 280 - W() * 0.3) * ((cycle - 0.5) * 2);
+        }
+        
+        if (Date.now() - (boss.lastShot || 0) > 1500) {
+            bossMissiles.push({
+                x: boss.x + 120,
+                y: boss.y + 130,
+                vx: -5
+            });
+            boss.lastShot = Date.now();
+            playSound('missile');
+        }
+    }
+    
+    // تحديث صواريخ البوس
+    for (let i = bossMissiles.length - 1; i >= 0; i--) {
+        const m = bossMissiles[i];
+        m.y += (player.y - m.y) * 0.03;
+        m.x += m.vx;
+        if (m.x < -50) bossMissiles.splice(i, 1);
+    }
+    
+    // تحديث الجزيئات
+    for (let i = particles.length - 1; i >= 0; i--) {
+        const p = particles[i];
+        p.x += p.vx;
+        p.y += p.vy;
+        p.vy += 0.2;
+        p.life -= 0.025;
+        if (p.life <= 0) particles.splice(i, 1);
+    }
+    
+    // Power-ups
+    if (Math.random() < 0.003) {
+        const types = ['heal', 'shield', 'laser', 'fire'];
+        powerups.push({
+            x: W() + 30,
+            y: 80 + Math.random() * (H() * 0.4),
+            type: types[Math.floor(Math.random() * types.length)],
+            speed: 2 + Math.random()
+        });
+    }
+    
+    for (let i = powerups.length - 1; i >= 0; i--) {
+        powerups[i].x -= powerups[i].speed;
+        if (powerups[i].x < -50) powerups.splice(i, 1);
+    }
+    
+    // التصادمات
+    checkCollisions();
+    
+    // التحقق من البوس
+    if (kills >= 70 && !isBossPhase) {
+        startBoss();
+    }
+    
+    // إزالة القواعد المدمرة والقديمة
+    groundBases = groundBases.filter(b => b.x - scrollX > -200 && b.hp > 0);
+    
+    // تحديث الـ HUD
+    document.getElementById('kills').textContent = kills;
+    document.getElementById('health').textContent = Math.max(0, Math.round(health));
+}
+
+// التصادمات
+function checkCollisions() {
+    const px = player.x;
+    const py = player.y;
+    const pw = player.w;
+    const ph = player.h;
+    
+    // رصاص اللاعب vs الأعداء
+    for (let i = bullets.length - 1; i >= 0; i--) {
+        const b = bullets[i];
+        
+        for (let j = enemies.length - 1; j >= 0; j--) {
+            const e = enemies[j];
+            if (b.x > e.x && b.x < e.x + e.w && b.y > e.y && b.y < e.y + e.h) {
+                createExplosion(e.x + 25, e.y + 14);
+                enemies.splice(j, 1);
+                bullets.splice(i, 1);
+                kills++;
+                break;
+            }
+        }
+        
+        // vs البوس
+        if (boss && b.x > boss.x && b.x < boss.x + 240 && b.y > boss.y && b.y < boss.y + 180) {
+            boss.hp -= (b.isLaser || b.isFire) ? 25 : 12;
+            bullets.splice(i, 1);
+            updateBossBar();
+            if (boss.hp <= 0) victory();
+        }
+    }
+    
+    // صواريخ vs أعداء
+    for (let i = missiles.length - 1; i >= 0; i--) {
+        const m = missiles[i];
+        
+        for (let j = enemies.length - 1; j >= 0; j--) {
+            const e = enemies[j];
+            if (m.x > e.x && m.x < e.x + e.w && m.y > e.y && m.y < e.y + e.h) {
+                createExplosion(e.x + 25, e.y + 14, true);
+                enemies.splice(j, 1);
+                missiles.splice(i, 1);
+                kills++;
+                break;
+            }
+        }
+        
+        // vs البوس
+        if (boss && m.x > boss.x && m.x < boss.x + 240 && m.y > boss.y && m.y < boss.y + 180) {
+            boss.hp -= 40;
+            createExplosion(m.x, m.y);
+            missiles.splice(i, 1);
+            updateBossBar();
+            if (boss.hp <= 0) victory();
+        }
+    }
+    
+    // طلقات الأعداء vs اللاعب
+    for (let i = enemyBullets.length - 1; i >= 0; i--) {
+        const b = enemyBullets[i];
+        if (b.x > px && b.x < px + pw && b.y > py && b.y < py + ph) {
+            if (Date.now() >= shieldEnd) {
+                health -= 6;
+                showDamage();
+            }
+            enemyBullets.splice(i, 1);
+        }
+    }
+    
+    // طلقات القواعد vs اللاعب
+    for (let i = baseBullets.length - 1; i >= 0; i--) {
+        const b = baseBullets[i];
+        if (b.x > px && b.x < px + pw && b.y > py && b.y < py + ph) {
+            if (Date.now() >= shieldEnd) {
+                health -= 8;
+                showDamage();
+            }
+            baseBullets.splice(i, 1);
+        }
+    }
+    
+    // صواريخ البوس vs اللاعب
+    for (let i = bossMissiles.length - 1; i >= 0; i--) {
+        const m = bossMissiles[i];
+        if (m.x > px && m.x < px + pw && m.y > py && m.y < py + ph) {
+            if (Date.now() >= shieldEnd) {
+                health -= 12;
+                showDamage();
+            }
+            createExplosion(m.x, m.y);
+            bossMissiles.splice(i, 1);
+        }
+    }
+    
+    // Power-ups vs اللاعب
+    for (let i = powerups.length - 1; i >= 0; i--) {
+        const p = powerups[i];
+        const dist = Math.hypot(p.x - (px + 35), p.y - (py + 17));
+        if (dist < 50) {
+            if (p.type === 'heal') health = Math.min(100, health + 15);
+            else if (p.type === 'shield') shieldEnd = Date.now() + 8000;
+            else if (p.type === 'laser') laserEnd = Date.now() + 8000;
+            else if (p.type === 'fire') fireEnd = Date.now() + 8000;
+            playSound('powerup');
+            powerups.splice(i, 1);
+        }
+    }
+    
+    if (health <= 0) gameOver();
+}
+
+function showDamage() {
+    const flash = document.getElementById('damage-flash');
+    flash.style.display = 'block';
+    setTimeout(() => flash.style.display = 'none', 100);
+}
+
+function startBoss() {
+    isBossPhase = true;
+    groundBases = [];
+    baseBullets = [];
+    boss = {
+        x: W(),
+        y: H() * 0.2,
+        hp: 10000,
+        maxHp: 10000,
+        angle: 0
+    };
+    document.getElementById('msg').style.display = 'block';
+    document.getElementById('boss-ui').style.display = 'block';
+    setTimeout(() => document.getElementById('msg').style.display = 'none', 3000);
+}
+
+function updateBossBar() {
+    if (boss) {
+        document.getElementById('boss-fill').style.width = (boss.hp / boss.maxHp * 100) + '%';
+    }
+}
+
+function gameOver() {
+    gameRunning = false;
+    document.getElementById('end-screen').style.display = 'flex';
+    document.getElementById('end-title').textContent = '💥 انهزام';
+    document.getElementById('end-message').textContent = `الإسقاطات: ${kills} | القواعد: ${basesDestroyed}`;
+}
+
+function victory() {
+    gameRunning = false;
+    createExplosion(boss.x + 120, boss.y + 90, true);
+    document.getElementById('end-screen').style.display = 'flex';
+    document.getElementById('end-title').textContent = '🏆 النصر!';
+    document.getElementById('end-message').textContent = `مبروك! دمرت ${kills} عدو و ${basesDestroyed} قاعدة`;
+}
+
+// الرسم
+function draw() {
+    ctx.fillStyle = '#010a16';
+    ctx.fillRect(0, 0, W(), H());
+    
+    drawStars();
+    
+    if (!isBossPhase) {
+        drawGround();
+        groundBases.forEach(drawBase);
+    }
+    
+    drawPlayer();
+    
+    enemies.forEach(drawEnemy);
+    
+    // الرصاص
+    bullets.forEach(b => {
+        if (b.isLaser) {
+            ctx.strokeStyle = '#00ffff';
+            ctx.lineWidth = 4;
+            ctx.shadowBlur = 15;
+            ctx.shadowColor = '#00ffff';
+            ctx.beginPath();
+            ctx.moveTo(player.x + 70, player.y + 17);
+            ctx.lineTo(b.x, b.y);
+            ctx.stroke();
+            ctx.shadowBlur = 0;
+        } else if (b.isFire) {
+            ctx.fillStyle = '#ff4400';
+            ctx.shadowBlur = 12;
+            ctx.shadowColor = '#ff4400';
+            ctx.fillRect(b.x - 8, b.y - 4, 25, 8);
+            ctx.shadowBlur = 0;
+        } else {
+            ctx.fillStyle = '#00ffcc';
+            ctx.shadowBlur = 8;
+            ctx.shadowColor = '#00ffcc';
+            ctx.fillRect(b.x, b.y - 2, 15, 4);
+            ctx.shadowBlur = 0;
+        }
+    });
+    
+    // الصواريخ الموجهة
+    missiles.forEach(m => {
+        ctx.fillStyle = '#f1c40f';
+        ctx.shadowBlur = 10;
+        ctx.shadowColor = '#f1c40f';
+        ctx.fillRect(m.x, m.y - 3, 20, 6);
+        ctx.fillStyle = '#ff6600';
+        ctx.fillRect(m.x - 12, m.y - 1, 12, 2);
+        ctx.shadowBlur = 0;
+    });
+    
+    // الصواريخ الأرضية
+    groundMissiles.forEach(gm => {
+        ctx.fillStyle = '#00ff00';
+        ctx.shadowBlur = 15;
+        ctx.shadowColor = '#00ff00';
+        ctx.beginPath();
+        ctx.arc(gm.x, gm.y, 6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+    });
+    
+    // طلقات الأعداء
+    enemyBullets.forEach(b => {
+        ctx.fillStyle = '#ff1744';
+        ctx.shadowBlur = 8;
+        ctx.shadowColor = '#ff0000';
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+    });
+    
+    // طلقات القواعد (بطيئة ومرئية)
+    baseBullets.forEach(b => {
+        ctx.fillStyle = '#ff8800';
+        ctx.shadowBlur = 15;
+        ctx.shadowColor = '#ff8800';
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, 8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffcc00';
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, 4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+    });
+    
+    // صواريخ البوس
+    bossMissiles.forEach(m => {
+        ctx.fillStyle = '#ff0044';
+        ctx.shadowBlur = 12;
+        ctx.shadowColor = '#ff0000';
+        ctx.fillRect(m.x, m.y - 4, 25, 8);
+        ctx.shadowBlur = 0;
+    });
+    
+    // Power-ups
+    powerups.forEach(p => {
+        let color, icon;
+        if (p.type === 'heal') { color = '#00ff00'; icon = '❤️'; }
+        else if (p.type === 'shield') { color = '#0088ff'; icon = '🛡️'; }
+        else if (p.type === 'laser') { color = '#ff0000'; icon = '⚡'; }
+        else if (p.type === 'fire') { color = '#ff69b4'; icon = '🔥'; }
+        
+        const pulse = 0.9 + 0.1 * Math.sin(Date.now() / 100);
+        ctx.fillStyle = color;
+        ctx.shadowBlur = 20;
+        ctx.shadowColor = color;
+        ctx.globalAlpha = 0.7;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 22 * pulse, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+        ctx.shadowBlur = 0;
+        ctx.font = '18px Arial';
+        ctx.textAlign = 'center';
+        ctx.fillText(icon, p.x, p.y + 6);
+    });
+    
+    // البوس
+    if (isBossPhase) drawBoss();
+    
+    // الجزيئات
+    particles.forEach(p => {
+        ctx.fillStyle = p.color;
+        ctx.globalAlpha = p.life;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size * p.life, 0, Math.PI * 2);
+        ctx.fill();
+    });
+    ctx.globalAlpha = 1;
+}
+
+// الحلقة الرئيسية
+function gameLoop() {
+    update();
+    draw();
+    if (gameRunning) requestAnimationFrame(gameLoop);
+}
+
+// إعادة اللعبة
+function restart() {
+    gameRunning = true;
+    kills = 0;
+    health = 100;
+    basesDestroyed = 0;
+    groundMissileCount = 5;
+    scrollX = 0;
+    isBossPhase = false;
+    boss = null;
+    shieldEnd = 0;
+    laserEnd = 0;
+    fireEnd = 0;
+    
+    player.x = 100;
+    player.y = 300;
+    
+    enemies = [];
+    bullets = [];
+    missiles = [];
+    groundMissiles = [];
+    enemyBullets = [];
+    baseBullets = [];
+    bossMissiles = [];
+    particles = [];
+    powerups = [];
+    
+    document.getElementById('kills').textContent = '0';
+    document.getElementById('health').textContent = '100';
+    document.getElementById('bases').textContent = '0';
+    document.getElementById('gmissiles').textContent = '5';
+    document.getElementById('boss-ui').style.display = 'none';
+    document.getElementById('end-screen').style.display = 'none';
+    
+    initStars();
+    initTerrain();
+    initBases();
+    
+    gameLoop();
+}
+
+// الأحداث
+window.addEventListener('keydown', e => {
+    keys[e.code] = true;
+    initAudio();
+    if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+});
+
+window.addEventListener('keyup', e => {
+    keys[e.code] = false;
+});
+
+document.getElementById('restart-button').addEventListener('click', restart);
+
+// بدء اللعبة
+initStars();
+initTerrain();
+initBases();
+gameLoop();
+</script>
+</body>
+</html>
